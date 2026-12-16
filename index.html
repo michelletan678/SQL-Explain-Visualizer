@@ -108,6 +108,16 @@ button{font:inherit;color:inherit;cursor:pointer}
       .chip{font-size:12px;border-radius:999px;padding:1px 8px;font-weight:500}
       .chip.warn{background:var(--warn-soft);color:var(--warn)}
       .chip.bad{background:var(--bad-soft);color:var(--bad)}
+      .sub{display:block;font-size:13px;margin-top:3px;color:var(--ink)}
+      .cond{display:block;font:12px var(--mono);color:var(--muted);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:560px}
+      .card.path{background:var(--accent-soft)}
+      .rank{padding:14px;margin-bottom:18px;display:grid;gap:6px}
+      .rank h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);font-weight:600}
+      .rk{display:flex;gap:10px;align-items:baseline;text-align:left;border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:7px 10px;width:100%}
+      .rk:hover{border-color:var(--accent)}
+      .rk>span:nth-child(2){flex:1;min-width:0;font-size:14px}
+      .rkv{font:13px var(--mono);color:var(--muted);white-space:nowrap}
+      .crumb{border:0;background:none;padding:0;color:var(--accent);text-decoration:underline;font-size:13px}
       .bar{display:block;height:7px;background:var(--code);border-radius:4px;margin:8px 0 5px;overflow:hidden}
       .bar i{display:block;height:100%;background:var(--accent);border-radius:4px}
       .bar i.w{background:var(--warn)}
@@ -151,6 +161,7 @@ button{font:inherit;color:inherit;cursor:pointer}
 
     <div id="result" hidden>
       <div class="sum" id="sum"></div>
+      <div id="rank"></div>
       <div class="work">
         <div>
           <div class="treebar">
@@ -345,7 +356,7 @@ function analyse(plan){
     kids.forEach(walk); n.step = ++step; order.push(n);
   })(plan.root);
   plan.order = order;
-  for (const n of plan.all) if (/^Limit/.test(n.type)) n.children.forEach(c => c.underLimit = true);
+  for (const n of plan.all) { n.children.forEach(c => c.parent = n); if (/^Limit/.test(n.type)) n.children.forEach(c => c.underLimit = true); }
   for (const n of plan.all){
     n.selfCost = Math.max(0, n.totalCost - n.children.reduce((a,c) => a + c.totalCost, 0));
     if (n.actual && !n.neverExec){
@@ -381,6 +392,16 @@ function warnings(n){
   const b = dmatch(n, /Batches:\s*(\d+)/);
   if (b && +b[1] > 1) w.push({lv:'warn', t:'Used ' + b[1] + ' batches, so the work spilled to disk. A larger work_mem can avoid this.'});
   return w;
+}
+function leaves(n){ const o = []; (function w(x){ if (x.rel) o.push(x.alias || x.rel); x.children.forEach(w); })(n); return [...new Set(o)]; }
+function side(c){ return leaves(c).join(', ') || c.type; }
+function sub(n){
+  if (n.children.length >= 2 && (/^Nested Loop/.test(n.type) || /Join$/.test(n.type))) return side(n.children[0]) + '  \u2192  ' + side(n.children[1]);
+  return '';
+}
+function cond(n){
+  const f = x => { const m = dmatch(x, /^(Join Filter|Hash Cond|Merge Cond|Index Cond|Recheck Cond|Filter):\s*(.*)/); return m ? m[1] + ': ' + m[2] : ''; };
+  return f(n) || (/^Nested Loop/.test(n.type) && n.children[1] ? f(n.children[1]) : '');
 }
 function plain(n){
   const T = n.type.replace(/^Parallel /, '');
@@ -426,7 +447,7 @@ function render(text){
   }
   PLAN = analyse(plan); stopPlay(); cardOf = new Map();
   $('#result').hidden = false;
-  renderSummary();
+  renderSummary(); renderRank();
   const tree = $('#tree'); tree.textContent = '';
   tree.append(renderNode(plan.root));
   select(plan.slowest);
@@ -447,6 +468,16 @@ function renderSummary(){
   items.push(box('Things to look at', String(nw), nw ? 'flagged in the tree' : 'nothing flagged'));
   const sum = $('#sum'); sum.textContent = ''; items.forEach(i => sum.append(i));
 }
+function renderRank(){
+  const top = [...PLAN.all].sort((a,b) => b.metric - a.metric).slice(0,5).filter(n => n.metric > 0);
+  const r = $('#rank'); r.textContent = '';
+  if (!top.length) return;
+  r.append(h('div', {class:'box rank'}, h('h3', null, 'Where the time goes (click to jump to the node)'),
+    top.map(n => h('button', {class:'rk', type:'button', onclick: () => { select(n); cardOf.get(n).scrollIntoView({block:'center'}); }},
+      h('span', {class:'step'}, '#' + n.step),
+      h('span', null, h('b', null, n.type), ' ', sub(n) || (n.rel ? 'on ' + n.rel + (n.alias ? ' ' + n.alias : '') : '')),
+      h('span', {class:'rkv'}, (PLAN.analyzed ? ms(n.selfMs) : 'cost ' + fmt(n.selfCost)) + ' \u00b7 ' + pct(n.share))))));
+}
 function level(n){
   if (n.warns.some(w => w.lv === 'bad')) return 'bad';
   if (n.warns.some(w => w.lv === 'warn')) return 'warn';
@@ -463,6 +494,8 @@ function renderNode(n){
       n.idx ? h('span', {class:'rel'}, 'via ' + n.idx) : null,
       name ? h('span', {class:'rel'}, 'on ' + name) : null,
       lv === 'bad' ? h('span', {class:'chip bad'}, 'check') : lv === 'warn' ? h('span', {class:'chip warn'}, 'slow spot') : null),
+    sub(n) ? h('span', {class:'sub'}, 'joins ', h('b', null, sub(n))) : null,
+    cond(n) ? h('span', {class:'cond', title:cond(n)}, cond(n)) : null,
     h('span', {class:'bar'}, h('i', {class:barCls, style:'width:' + Math.max(n.share*100, n.metric > 0 ? 1.5 : 0).toFixed(1) + '%'})),
     h('span', {class:'c3'},
       PLAN.analyzed
@@ -478,11 +511,23 @@ function renderNode(n){
 }
 function select(n){
   SEL = n;
-  cardOf.forEach((c, k) => c.classList.toggle('sel', k === n));
+  const anc = new Set(); for (let p = n.parent; p; p = p.parent) anc.add(p);
+  cardOf.forEach((c, k) => { c.classList.toggle('sel', k === n); c.classList.toggle('path', anc.has(k)); });
   const d = $('#detail'); d.textContent = '';
   const full = n.type + (n.idx ? ' using ' + n.idx : '') + (n.rel ? ' on ' + n.rel + (n.alias ? ' ' + n.alias : '') : '');
   d.append(h('div', null, h('h3', null, 'Step #' + n.step + (n === PLAN.slowest ? ' - biggest cost' : '')), h('h2', null, full)));
-  d.append(h('div', null, h('p', null, plain(n))));
+  if (n.parent){
+    const chain = []; for (let p = n.parent; p; p = p.parent) chain.unshift(p);
+    const cr = h('p', {class:'hint'}, 'Path from the top: ');
+    chain.forEach((a, i) => { if (i) cr.append(' \u203a '); cr.append(h('button', {class:'crumb', type:'button', onclick: () => select(a)}, a.type + ' #' + a.step)); });
+    d.append(cr);
+  }
+  const pl = h('div', null, h('p', null, plain(n)));
+  if (/^Nested Loop/.test(n.type) && n.children.length >= 2){
+    const o = n.children[0], i = n.children[1];
+    pl.append(h('p', {class:'hint', style:'margin-top:6px'}, 'Outer side: ' + side(o) + ', ' + fmt(o.actual ? o.actRows * o.loops : o.estRows) + ' rows. Inner side: ' + side(i) + (i.actual ? ', ran ' + fmt(i.loops) + ' times.' : '.')));
+  }
+  d.append(pl);
   if (n.warns.length) d.append(h('div', null, h('h3', null, 'Look at this'), n.warns.map(w => h('div', {class:'note ' + w.lv}, w.t))));
   const kv = [['Rows expected', fmt(n.estRows)]];
   if (n.actual && !n.neverExec){
