@@ -482,7 +482,7 @@ function select(n){
   const d = $('#detail'); d.textContent = '';
   const full = n.type + (n.idx ? ' using ' + n.idx : '') + (n.rel ? ' on ' + n.rel + (n.alias ? ' ' + n.alias : '') : '');
   d.append(h('div', null, h('h3', null, 'Step #' + n.step + (n === PLAN.slowest ? ' - biggest cost' : '')), h('h2', null, full)));
-  d.append(h('div', null, h('h3', null, 'In plain English'), h('p', null, plain(n))));
+  d.append(h('div', null, h('p', null, plain(n))));
   if (n.warns.length) d.append(h('div', null, h('h3', null, 'Look at this'), n.warns.map(w => h('div', {class:'note ' + w.lv}, w.t))));
   const kv = [['Rows expected', fmt(n.estRows)]];
   if (n.actual && !n.neverExec){
