@@ -1,0 +1,654 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SQL plan reader</title>
+<meta name="claude:search" content="An interactive learning tool for PostgreSQL EXPLAIN, EXPLAIN ANALYZE, ANALYZE and PREPARE/EXECUTE. Paste a query plan and see it as a tree with plain-English explanations, time bars and warnings, or step through an animation of how a query is parsed, planned and executed. Plain HTML, CSS and JavaScript with no network calls. Similar to a query plan visualizer or explain viewer.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+/* Layout idea: a quiet instrument panel. Paste at top, tree left, explanation right. */
+:root{
+  --bg:#f3f4ef; --surface:#ffffff; --ink:#1c2420; --muted:#5b665f; --line:#d9ddd3;
+  --accent:#0e6b5c; --accent-soft:#dcefe9; --warn:#9a5200; --warn-soft:#fbecd5;
+  --bad:#b3261e; --bad-soft:#f8dedb; --code:#eceee7;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace;
+}
+@media (prefers-color-scheme:dark){
+  :root:not([data-theme="light"]){
+    color-scheme:dark;
+    --bg:#131a17; --surface:#1b2420; --ink:#e6ece8; --muted:#9aa7a0; --line:#2c3832;
+    --accent:#4fc3a9; --accent-soft:#1c3a33; --warn:#f0a54a; --warn-soft:#3a2c14;
+    --bad:#ff8a80; --bad-soft:#3d1f1c; --code:#202b26;
+  }
+}
+:root[data-theme="dark"]{
+  color-scheme:dark;
+  --bg:#131a17; --surface:#1b2420; --ink:#e6ece8; --muted:#9aa7a0; --line:#2c3832;
+  --accent:#4fc3a9; --accent-soft:#1c3a33; --warn:#f0a54a; --warn-soft:#3a2c14;
+  --bad:#ff8a80; --bad-soft:#3d1f1c; --code:#202b26;
+}
+*{box-sizing:border-box}
+html,body{margin:0}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 var(--sans);-webkit-font-smoothing:antialiased}
+h1,h2,h3{text-wrap:balance;line-height:1.2;margin:0}
+code,pre,textarea,.mono{font-family:var(--mono)}
+button{font:inherit;color:inherit;cursor:pointer}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+
+<style>
+.wrap{max-width:1180px;margin:0 auto;padding:28px 16px 64px}
+.top{display:flex;flex-wrap:wrap;gap:16px 32px;align-items:end;justify-content:space-between;margin-bottom:22px}
+.top h1{font-size:28px;font-weight:600;letter-spacing:-.01em}
+.top p{margin:6px 0 0;color:var(--muted);max-width:60ch}
+.tabs{display:flex;gap:4px;background:var(--code);padding:4px;border-radius:10px}
+.tabs button{border:0;background:transparent;padding:8px 16px;border-radius:7px;font-weight:500;color:var(--muted)}
+.tabs button[aria-selected="true"]{background:var(--surface);color:var(--ink);box-shadow:0 1px 2px rgba(0,0,0,.12)}
+.panel[hidden]{display:none}
+.box{background:var(--surface);border:1px solid var(--line);border-radius:12px}
+.btn{border:1px solid var(--line);background:var(--surface);padding:7px 13px;border-radius:8px;font-size:14px;font-weight:500}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:var(--surface)}
+.btn.primary:hover{filter:brightness(1.08)}
+</style>
+<div class="wrap">
+  <header class="top">
+    <div>
+      <h1>SQL plan reader</h1>
+      <p>Paste the output of <code>EXPLAIN</code> or <code>EXPLAIN ANALYZE</code> and read it as a tree. Everything runs in this page; nothing is sent anywhere.</p>
+    </div>
+    <div class="tabs" role="tablist">
+      <button role="tab" id="tab-plan" aria-selected="true" aria-controls="panel-plan">Read a plan</button>
+      <button role="tab" id="tab-how" aria-selected="false" aria-controls="panel-how">How it works</button>
+    </div>
+  </header>
+
+  <!-- ============ TAB 1: PLAN READER ============ -->
+  <section class="panel" id="panel-plan" role="tabpanel" aria-labelledby="tab-plan">
+    <style>
+      .input{padding:16px;display:grid;gap:12px}
+      .input-head{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;justify-content:space-between}
+      .input-head strong{font-size:15px}
+      .samples{display:flex;flex-wrap:wrap;gap:8px;align-items:center;font-size:14px;color:var(--muted)}
+      textarea#planText{width:100%;min-height:190px;resize:vertical;background:var(--code);color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:12px;font-size:13px;line-height:1.5;tab-size:4;white-space:pre}
+      .sqlnote{font-size:13px;color:var(--muted);margin:0}
+      .sqlnote code{background:var(--code);padding:1px 6px;border-radius:5px;color:var(--ink)}
+      .sampleSql{margin:0;background:var(--code);border-radius:8px;padding:10px 12px;font-size:12.5px;white-space:pre-wrap;color:var(--ink)}
+      .actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+      .err{color:var(--bad);font-size:14px;margin:0}
+      .sum{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:18px 0}
+      .sum .box{padding:12px 14px}
+      .sum small{display:block;color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.05em}
+      .sum b{display:block;font-size:20px;font-weight:600;margin-top:2px;font-variant-numeric:tabular-nums}
+      .sum span{font-size:13px;color:var(--muted)}
+      .work{display:grid;grid-template-columns:minmax(0,1fr) 380px;gap:18px;align-items:start}
+      .treebar{display:flex;flex-wrap:wrap;gap:10px;align-items:center;margin-bottom:12px}
+      .treebar p{margin:0;font-size:14px;color:var(--muted);flex:1 1 260px}
+      .tree{overflow-x:auto;padding-bottom:8px}
+      .node{position:relative}
+      .kids{margin:10px 0 0 22px;padding-left:18px;border-left:2px solid var(--line);display:flex;flex-direction:column;gap:10px}
+      .kids>.node::before{content:"";position:absolute;left:-18px;top:28px;width:18px;border-top:2px solid var(--line)}
+      .card{display:block;width:100%;min-width:300px;text-align:left;background:var(--surface);border:1px solid var(--line);border-left:5px solid var(--accent);border-radius:10px;padding:10px 12px}
+      .card:hover{border-color:var(--accent)}
+      .card.lv-warn{border-left-color:var(--warn)}
+      .card.lv-bad{border-left-color:var(--bad)}
+      .card.sel{outline:2px solid var(--accent);outline-offset:1px}
+      .card.playing{background:var(--accent-soft)}
+      .c1{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+      .step{font:500 12px var(--mono);background:var(--code);color:var(--muted);border-radius:6px;padding:1px 7px}
+      .ttl{font-weight:600}
+      .rel{font:13px var(--mono);color:var(--muted)}
+      .chip{font-size:12px;border-radius:999px;padding:1px 8px;font-weight:500}
+      .chip.warn{background:var(--warn-soft);color:var(--warn)}
+      .chip.bad{background:var(--bad-soft);color:var(--bad)}
+      .bar{display:block;height:7px;background:var(--code);border-radius:4px;margin:8px 0 5px;overflow:hidden}
+      .bar i{display:block;height:100%;background:var(--accent);border-radius:4px}
+      .bar i.w{background:var(--warn)}
+      .bar i.b{background:var(--bad)}
+      .c3{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:13px;color:var(--muted);font-variant-numeric:tabular-nums}
+      .c3 b{color:var(--ink);font-weight:500}
+      .detail{position:sticky;top:12px;padding:16px;display:grid;gap:14px;max-height:calc(100vh - 24px);overflow:auto}
+      .detail h2{font-size:18px}
+      .detail h3{font-size:12px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted);margin-bottom:6px;font-weight:600}
+      .detail p{margin:0}
+      .kv{display:grid;grid-template-columns:1fr auto;gap:4px 12px;font-size:14px;font-variant-numeric:tabular-nums}
+      .kv span:nth-child(odd){color:var(--muted)}
+      .kv span:nth-child(even){text-align:right;font-family:var(--mono);font-size:13px}
+      .note{border-radius:8px;padding:8px 10px;font-size:14px;margin-bottom:6px}
+      .note.warn{background:var(--warn-soft);color:var(--warn)}
+      .note.bad{background:var(--bad-soft);color:var(--bad)}
+      .note.info{background:var(--code);color:var(--muted)}
+      .raw{margin:0;background:var(--code);border-radius:8px;padding:8px 10px;font-size:12px;white-space:pre-wrap;word-break:break-word}
+      .hint{font-size:13px;color:var(--muted);margin:0}
+      @media (max-width:920px){.work{grid-template-columns:minmax(0,1fr)}.detail{position:static;max-height:none}}
+    </style>
+
+    <div class="box input">
+      <div class="input-head">
+        <strong>1. Paste a plan</strong>
+        <div class="samples">Or load a sample:
+          <button class="btn" data-sample="join">Join + sort (ANALYZE)</button>
+          <button class="btn" data-sample="loop">Slow nested loop</button>
+          <button class="btn" data-sample="plain">EXPLAIN only</button>
+        </div>
+      </div>
+      <p class="sqlnote">Get a plan by putting this before your query: <code>EXPLAIN (ANALYZE, BUFFERS) SELECT ...</code>. Paste only the plan lines. Works with PostgreSQL text format; other databases print plans differently.</p>
+      <pre class="sampleSql" id="sampleSql"></pre>
+      <textarea id="planText" spellcheck="false" aria-label="Query plan text"></textarea>
+      <div class="actions">
+        <button class="btn primary" id="go">Visualize</button>
+        <button class="btn" id="clear">Clear</button>
+        <span class="err" id="err" role="alert"></span>
+      </div>
+    </div>
+
+    <div id="result" hidden>
+      <div class="sum" id="sum"></div>
+      <div class="work">
+        <div>
+          <div class="treebar">
+            <p><b>2. Read the tree.</b> Rows flow upward: the deepest nodes run first and hand rows to their parent. Bar length is the share of time spent inside that node alone, children excluded. Click any node.</p>
+            <button class="btn" id="play">Play execution order</button>
+            <button class="btn" id="stop" hidden>Stop</button>
+          </div>
+          <div class="tree" id="tree"></div>
+        </div>
+        <aside class="box detail" id="detail" aria-live="polite"></aside>
+      </div>
+    </div>
+  </section>
+
+  <!-- ============ TAB 2: HOW IT WORKS ============ -->
+  <section class="panel" id="panel-how" role="tabpanel" aria-labelledby="tab-how" hidden>
+    <style>
+      .how{display:grid;gap:22px}
+      .how section{padding:20px}
+      .how h2{font-size:20px;margin-bottom:6px}
+      .how .lede{margin:0 0 14px;color:var(--muted);max-width:75ch}
+      .callout{background:var(--accent-soft);border-radius:10px;padding:12px 14px;margin-bottom:16px;max-width:80ch}
+      .callout b{font-weight:600}
+      .cmds{display:flex;flex-wrap:wrap;gap:8px;margin-bottom:14px}
+      .cmds button{font-family:var(--mono);font-size:13px;border:1px solid var(--line);background:var(--surface);border-radius:8px;padding:7px 12px}
+      .cmds button[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--surface)}
+      .cmdsql{margin:0 0 14px;background:var(--code);border-radius:8px;padding:10px 12px;font-size:13px;white-space:pre-wrap}
+      .pipe{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px}
+      .stage{position:relative;border:1px solid var(--line);border-radius:10px;padding:10px 12px;background:var(--surface);transition:background .25s,border-color .25s,opacity .25s;min-height:150px}
+      .stage:not(:last-child)::after{content:"\2192";position:absolute;right:-13px;top:14px;color:var(--muted);font-size:16px;z-index:1}
+      .stage h3{font-size:15px;margin-bottom:4px}
+      .stage .tag{display:inline-block;font-size:12px;font-weight:600;border-radius:999px;padding:1px 9px;margin-bottom:6px}
+      .stage p{margin:0;font-size:13px;color:var(--muted)}
+      .stage.run{border-color:var(--accent)}
+      .stage.run .tag{background:var(--accent-soft);color:var(--accent)}
+      .stage.skip{opacity:.5}
+      .stage.skip .tag{background:var(--code);color:var(--muted)}
+      .stage.defer .tag,.stage.reuse .tag{background:var(--warn-soft);color:var(--warn)}
+      .stage.defer,.stage.reuse{border-style:dashed}
+      .stage.now{background:var(--accent-soft);border-width:2px}
+      .stats{margin-top:12px;display:flex;gap:12px;align-items:center;flex-wrap:wrap;border:1px dashed var(--line);border-radius:10px;padding:10px 12px;font-size:14px;color:var(--muted);transition:background .25s}
+      .stats.lit{background:var(--accent-soft);border:1px solid var(--accent);color:var(--ink)}
+      .outbox{margin-top:14px;display:grid;gap:8px}
+      .outbox p{margin:0}
+      .warnbox{background:var(--warn-soft);color:var(--warn);border-radius:8px;padding:8px 12px;font-size:14px}
+      .anat{background:var(--code);border-radius:10px;padding:16px;font:14px/2.3 var(--mono);overflow-x:auto;white-space:nowrap}
+      .anat .p{border:0;border-bottom:2px solid var(--accent);background:transparent;color:var(--ink);font:inherit;padding:0 2px;cursor:pointer;border-radius:3px}
+      .anat .p:hover,.anat .p[aria-pressed="true"]{background:var(--accent-soft)}
+      .anat .p.act{border-bottom-color:var(--warn)}
+      .anatx{margin-top:12px;min-height:3.2em;max-width:75ch}
+      .anatx b{font-family:var(--mono);font-weight:500}
+      .rules{display:grid;grid-template-columns:repeat(auto-fit,minmax(230px,1fr));gap:12px;margin:0;padding:0;list-style:none}
+      .rules li{border:1px solid var(--line);border-radius:10px;padding:12px 14px;font-size:14px}
+      .rules b{display:block;margin-bottom:3px}
+      @media (max-width:860px){.pipe{grid-template-columns:1fr}.stage{min-height:0}.stage:not(:last-child)::after{content:"\2193";right:auto;left:14px;top:auto;bottom:-17px}}
+    </style>
+
+    <div class="how">
+      <section class="box">
+        <h2>What do EXPLAIN, ANALYZE and EXECUTE each do?</h2>
+        <p class="lede">The words overlap, which is why they are confusing. Pick a command and run it through the stages every query goes through.</p>
+        <div class="callout"><b>ANALYZE means two different things.</b> On its own, <code>ANALYZE orders;</code> counts and samples the table so the planner has statistics. After EXPLAIN, <code>EXPLAIN ANALYZE ...</code> actually runs your query and measures it.</div>
+        <div class="cmds" id="cmds" role="group" aria-label="Command"></div>
+        <pre class="cmdsql" id="cmdsql"></pre>
+        <div class="actions" style="display:flex;gap:8px;margin-bottom:12px"><button class="btn primary" id="runpipe">Run it</button><button class="btn" id="resetpipe">Reset</button></div>
+        <div class="pipe" id="pipe"></div>
+        <div class="stats" id="stats"></div>
+        <div class="outbox" id="outbox"></div>
+      </section>
+
+      <section class="box">
+        <h2>Anatomy of one plan line</h2>
+        <p class="lede">Every node in the tree is one line like this. Click a piece to see what it means. Blue-underlined pieces exist in every plan; orange ones appear only with ANALYZE.</p>
+        <div class="anat" id="anat"></div>
+        <div class="anatx" id="anatx"></div>
+      </section>
+
+      <section class="box">
+        <h2>Five rules for reading a plan</h2>
+        <ul class="rules">
+          <li><b>1. Start at the deepest line.</b>Indentation shows nesting. The most indented nodes run first and feed rows upward.</li>
+          <li><b>2. Hash Join builds its second child first.</b>It fills a hash table from the lower child, then streams the upper child through it.</li>
+          <li><b>3. Time is per loop.</b>Multiply actual time by loops. A 0.04 ms step that runs 9,800 times costs about 392 ms.</li>
+          <li><b>4. Compare estimated and actual rows.</b>A gap of 10x or more means the planner guessed wrong, often from stale statistics. Run ANALYZE on the table.</li>
+          <li><b>5. Cost is not time.</b>Cost is an internal unit for comparing plans. Only the actual time numbers are real milliseconds.</li>
+        </ul>
+      </section>
+    </div>
+  </section>
+</div>
+
+<script>
+/* ---------- helpers ---------- */
+const $ = s => document.querySelector(s);
+function h(tag, attrs, ...kids){
+  const e = document.createElement(tag);
+  if (attrs) for (const k in attrs){
+    if (k === 'class') e.className = attrs[k];
+    else if (k.slice(0,2) === 'on') e.addEventListener(k.slice(2), attrs[k]);
+    else e.setAttribute(k, attrs[k]);
+  }
+  for (const c of kids.flat(Infinity)){ if (c == null || c === false) continue; e.append(c.nodeType ? c : document.createTextNode(c)); }
+  return e;
+}
+const fmt = n => n == null ? '-' : (Math.abs(n) >= 100 ? Math.round(n).toLocaleString('en-US') : (+n.toFixed(2)).toLocaleString('en-US'));
+const ms  = n => n == null ? '-' : (n >= 1000 ? (n/1000).toFixed(2) + ' s' : fmt(n) + ' ms');
+const pct = n => (n*100 < 1 && n > 0 ? '<1' : Math.round(n*100)) + '%';
+
+/* ---------- sample plans (hand-written examples) ---------- */
+const SAMPLES = {
+join: {
+sql: "SELECT c.name, count(*) AS orders\nFROM customers c\nJOIN orders o ON o.customer_id = c.id\nWHERE o.created_at > '2026-01-01'\nGROUP BY c.name\nORDER BY orders DESC\nLIMIT 5;",
+plan: `Limit  (cost=4821.40..4821.41 rows=5 width=40) (actual time=96.210..96.214 rows=5 loops=1)
+  ->  Sort  (cost=4821.40..4824.15 rows=1100 width=40) (actual time=96.208..96.210 rows=5 loops=1)
+        Sort Key: (count(*)) DESC
+        Sort Method: top-N heapsort  Memory: 25kB
+        ->  HashAggregate  (cost=4789.90..4800.90 rows=1100 width=40) (actual time=95.380..95.790 rows=1000 loops=1)
+              Group Key: c.name
+              Batches: 1  Memory Usage: 193kB
+              ->  Hash Join  (cost=31.50..4539.90 rows=50000 width=32) (actual time=0.480..71.020 rows=48210 loops=1)
+                    Hash Cond: (o.customer_id = c.id)
+                    ->  Seq Scan on orders o  (cost=0.00..4290.00 rows=50000 width=4) (actual time=0.015..48.300 rows=48210 loops=1)
+                          Filter: (created_at > '2026-01-01'::date)
+                          Rows Removed by Filter: 151790
+                    ->  Hash  (cost=19.00..19.00 rows=1000 width=36) (actual time=0.450..0.451 rows=1000 loops=1)
+                          Buckets: 1024  Batches: 1  Memory Usage: 70kB
+                          ->  Seq Scan on customers c  (cost=0.00..19.00 rows=1000 width=36) (actual time=0.008..0.220 rows=1000 loops=1)
+Planning Time: 0.320 ms
+Execution Time: 96.300 ms`},
+loop: {
+sql: "SELECT u.id, s.started_at\nFROM users u\nJOIN sessions s ON s.user_id = u.id\nWHERE u.status = 'inactive';",
+plan: `Nested Loop  (cost=0.29..16.34 rows=1 width=72) (actual time=0.040..412.500 rows=9800 loops=1)
+  ->  Seq Scan on users u  (cost=0.00..8.02 rows=1 width=40) (actual time=0.015..9.800 rows=9800 loops=1)
+        Filter: (status = 'inactive'::text)
+        Rows Removed by Filter: 200
+  ->  Index Scan using sessions_user_id_idx on sessions s  (cost=0.29..8.31 rows=1 width=40) (actual time=0.038..0.040 rows=1 loops=9800)
+        Index Cond: (user_id = u.id)
+Planning Time: 0.210 ms
+Execution Time: 413.100 ms`},
+plain: {
+sql: "EXPLAIN\nSELECT * FROM products WHERE price > 50 ORDER BY name;",
+plan: `Sort  (cost=1250.30..1268.80 rows=7400 width=120)
+  Sort Key: name
+  ->  Seq Scan on products  (cost=0.00..764.00 rows=7400 width=120)
+        Filter: (price > '50'::numeric)`}
+};
+
+/* ---------- parser (PostgreSQL text format) ---------- */
+const NODE_RE = /^(.*?)\s+\(cost=([\d.]+)\.\.([\d.]+)\s+rows=(\d+)\s+width=(\d+)\)(?:\s+\(actual time=([\d.]+)\.\.([\d.]+)\s+rows=(\d+)\s+loops=(\d+)\))?/;
+function parsePlan(text){
+  const lines = text.replace(/\t/g, '    ').split('\n');
+  const stack = [], all = [], meta = {};
+  let root = null, last = null, ended = false;
+  for (const raw of lines){
+    if (!raw.trim()) continue;
+    const m = raw.match(/^(\s*)(->\s*)?(.*)$/);
+    const lead = m[1].length, arrow = !!m[2], body = m[3].trimEnd();
+    if (/^QUERY PLAN$/i.test(body.trim()) || /^[-+]+$/.test(body.trim())) continue;
+    const et = body.match(/^Execution Time:\s*([\d.]+)/i);
+    if (et){ meta.exec = +et[1]; continue; }
+    const pt = body.match(/^Planning Time:\s*([\d.]+)/i);
+    if (pt){ meta.planning = +pt[1]; ended = true; continue; }
+    if (ended) continue;
+    const nm = body.match(NODE_RE);
+    if (nm && (arrow || !root)){
+      const label = nm[1].trim();
+      const lm = label.match(/^(.*?)(?: using (\S+))?(?: on (\S+)(?: (\S+))?)?$/);
+      const n = {
+        type: lm[1], idx: lm[2] || '', rel: lm[3] || '', alias: lm[4] || '',
+        startCost: +nm[2], totalCost: +nm[3], estRows: +nm[4], width: +nm[5],
+        actual: nm[6] != null, neverExec: /\(never executed\)/.test(body),
+        startMs: nm[6] != null ? +nm[6] : null, endMs: nm[7] != null ? +nm[7] : null,
+        actRows: nm[8] != null ? +nm[8] : null, loops: nm[9] != null ? +nm[9] : 1,
+        details: [], children: [], indent: lead
+      };
+      while (stack.length && stack[stack.length-1].indent >= lead) stack.pop();
+      if (stack.length) stack[stack.length-1].children.push(n); else if (!root) root = n; else continue;
+      stack.push(n); all.push(n); last = n;
+    } else if (last){
+      last.details.push(body.trim());
+    }
+  }
+  return { root, all, meta, analyzed: all.some(n => n.actual) };
+}
+
+/* ---------- analysis ---------- */
+const isHashJoin = t => /Hash(\s\w+)?\sJoin$/.test(t);
+function analyse(plan){
+  const order = []; let step = 0;
+  (function walk(n){
+    const kids = isHashJoin(n.type) ? [...n.children].reverse() : n.children;
+    kids.forEach(walk); n.step = ++step; order.push(n);
+  })(plan.root);
+  plan.order = order;
+  for (const n of plan.all) if (/^Limit/.test(n.type)) n.children.forEach(c => c.underLimit = true);
+  for (const n of plan.all){
+    n.selfCost = Math.max(0, n.totalCost - n.children.reduce((a,c) => a + c.totalCost, 0));
+    if (n.actual && !n.neverExec){
+      n.totalMs = n.endMs * n.loops;
+      n.selfMs = Math.max(0, n.totalMs - n.children.reduce((a,c) => a + (c.actual && !c.neverExec ? c.endMs * c.loops : 0), 0));
+    } else { n.totalMs = 0; n.selfMs = 0; }
+  }
+  const useMs = plan.analyzed;
+  const sum = plan.all.reduce((a,n) => a + (useMs ? n.selfMs : n.selfCost), 0) || 1;
+  for (const n of plan.all){ n.metric = useMs ? n.selfMs : n.selfCost; n.share = n.metric / sum; n.warns = warnings(n); }
+  plan.slowest = plan.all.reduce((a,n) => n.metric > a.metric ? n : a, plan.all[0]);
+  plan.totalMs = plan.meta.exec != null ? plan.meta.exec : plan.root.totalMs;
+  return plan;
+}
+function dmatch(n, re){ for (const l of n.details){ const m = l.match(re); if (m) return m; } return null; }
+function warnings(n){
+  const w = [];
+  if (n.neverExec){ w.push({lv:'info', t:'This node never ran. A step before it returned no rows, so Postgres skipped it.'}); return w; }
+  if (n.actual){
+    const e = n.estRows, a = n.actRows, hi = Math.max(e,a), lo = Math.max(Math.min(e,a),1);
+    if (hi/lo >= 10 && hi - Math.min(e,a) >= 10 && !(n.underLimit && a < e))
+      w.push({lv:'bad', t:'The planner expected ' + fmt(e) + ' rows per loop but got ' + fmt(a) + ' (' + fmt(hi/lo) + 'x ' + (a > e ? 'more' : 'fewer') + '). It chose this plan from a wrong guess. Out-of-date statistics are the usual cause. Run ANALYZE on the table.'});
+    if (n.loops >= 1000)
+      w.push({lv:'warn', t:'Ran ' + fmt(n.loops) + ' times. Each run takes ' + ms(n.endMs) + ', but together they take ' + ms(n.totalMs) + '.'});
+  }
+  const rm = dmatch(n, /^Rows Removed by (?:Join )?Filter:\s*(\d+)/);
+  if (rm && /Seq Scan/.test(n.type)){
+    const r = +rm[1], kept = n.actual ? n.actRows * n.loops : n.estRows;
+    if (r >= 1000 && r > kept * 2) w.push({lv:'warn', t:'Read ' + fmt(r + kept) + ' rows and threw away ' + fmt(r) + '. An index on the filtered column might let Postgres skip them.'});
+  }
+  const sd = dmatch(n, /Sort Method:\s*external\S*\s+Disk:\s*(\S+)/i);
+  if (sd) w.push({lv:'warn', t:'The sort did not fit in memory and spilled ' + sd[1] + ' to disk. A larger work_mem can avoid this.'});
+  const b = dmatch(n, /Batches:\s*(\d+)/);
+  if (b && +b[1] > 1) w.push({lv:'warn', t:'Used ' + b[1] + ' batches, so the work spilled to disk. A larger work_mem can avoid this.'});
+  return w;
+}
+function plain(n){
+  const T = n.type.replace(/^Parallel /, '');
+  const rel = n.rel ? '"' + n.rel + '"' : 'the table', idx = n.idx ? '"' + n.idx + '"' : 'an index';
+  const sk = dmatch(n, /Sort Key:\s*(.*)/);
+  const rules = [
+    [/^Seq Scan/, () => 'Reads every row of ' + rel + ' from start to finish and keeps the rows that pass the filter. Fine for small tables or when most rows are needed. Slow when the table is large and few rows survive.'],
+    [/^Index Only Scan/, () => 'Answers from index ' + idx + ' alone, without visiting ' + rel + '. Fast, because the index already holds the needed columns.'],
+    [/^Index Scan/, () => 'Uses index ' + idx + ' to jump straight to matching rows in ' + rel + ', then fetches each row from the table. Fast when few rows match.'],
+    [/^Bitmap Index Scan/, () => 'Looks in index ' + idx + ' and marks which table pages hold matches. It returns no rows itself; the Bitmap Heap Scan above uses the marks.'],
+    [/^Bitmap Heap Scan/, () => 'Visits the pages of ' + rel + ' marked by the bitmap below, in disk order, and picks out the matching rows. A middle ground between an index scan and a full scan.'],
+    [/^Nested Loop/, () => 'For each row from the first child (outer), runs the second child (inner) to find matches. Great when the outer side is small and the inner side has an index. Costly when the outer side is large.'],
+    [/Hash(\s\w+)?\sJoin$/, () => 'Builds a hash table in memory from the second child (the Hash node), then streams the first child and looks up each row. Good for joining large, unsorted inputs on equality.'],
+    [/^Hash$/, () => 'Collects incoming rows into an in-memory hash table for the join above. It returns no rows itself.'],
+    [/^Merge(\s\w+)?\sJoin$/, () => 'Walks two inputs that are both sorted on the join key and zips them together. Efficient when the sort order is free, for example from an index.'],
+    [/^Sort/, () => 'Sorts all incoming rows' + (sk ? ' by ' + sk[1] : '') + '. It must read every row before it can return the first one. The detail lines say whether the sort fit in memory.'],
+    [/Aggregate$/, () => 'Combines rows into groups (or one total) and computes things like COUNT, SUM and AVG. HashAggregate keeps groups in a hash table. GroupAggregate needs sorted input. A plain Aggregate produces one row.'],
+    [/^Limit/, () => 'Stops after the requested number of rows. Steps below can stop early too, as long as they do not need to read everything first.'],
+    [/^Gather/, () => 'Collects rows from parallel worker processes and merges them into one stream.'],
+    [/^Materialize/, () => 'Stores its child\'s output in memory so the parent can re-read it without recomputing.'],
+    [/^Unique/, () => 'Removes duplicate rows from sorted input.'],
+    [/^Append/, () => 'Concatenates the results of several children, as in UNION ALL or partitioned tables.'],
+    [/^Result/, () => 'Computes a value or a constant row without reading a table.'],
+    [/^CTE Scan/, () => 'Reads the stored result of a WITH query.'],
+    [/^Subquery Scan/, () => 'Reads the output of a subquery as if it were a table.'],
+    [/^WindowAgg/, () => 'Computes window functions such as ROW_NUMBER() or running totals over sorted rows.'],
+    [/^(Insert|Update|Delete)/, () => 'Writes the incoming rows to ' + rel + '.']
+  ];
+  for (const [re, f] of rules) if (re.test(T)) return f();
+  return 'A plan step called "' + n.type + '". Use the numbers below to see how many rows it produced and how long it took.';
+}
+
+/* ---------- rendering the plan tab ---------- */
+let PLAN = null, SEL = null, cardOf = new Map(), timer = null;
+
+function render(text){
+  const err = $('#err'); err.textContent = '';
+  const plan = parsePlan(text);
+  if (!plan.root){
+    $('#result').hidden = true;
+    err.textContent = 'No plan lines found. Each line should look like: Seq Scan on t (cost=0.00..10.00 rows=100 width=8). Paste the text output of EXPLAIN.';
+    return;
+  }
+  PLAN = analyse(plan); stopPlay(); cardOf = new Map();
+  $('#result').hidden = false;
+  renderSummary();
+  const tree = $('#tree'); tree.textContent = '';
+  tree.append(renderNode(plan.root));
+  select(plan.slowest);
+}
+function renderSummary(){
+  const p = PLAN, s = p.slowest, box = (a,b,c) => h('div', {class:'box'}, h('small', null, a), h('b', null, b), c ? h('span', null, c) : null);
+  const items = [];
+  if (p.analyzed){
+    items.push(box('Execution time', ms(p.meta.exec != null ? p.meta.exec : p.root.totalMs), 'measured by running the query'));
+    items.push(box('Planning time', p.meta.planning != null ? ms(p.meta.planning) : '-', 'time to choose the plan'));
+    items.push(box('Slowest step', s.type, fmt(s.selfMs) + ' ms alone, ' + pct(s.share) + ' of total'));
+  } else {
+    items.push(box('Estimated total cost', fmt(p.root.totalCost), 'planner units, not milliseconds'));
+    items.push(box('Query was run?', 'No', 'plain EXPLAIN only estimates'));
+    items.push(box('Costliest step', s.type, pct(s.share) + ' of estimated cost'));
+  }
+  const nw = p.all.reduce((a,n) => a + n.warns.filter(w => w.lv !== 'info').length, 0);
+  items.push(box('Things to look at', String(nw), nw ? 'flagged in the tree' : 'nothing flagged'));
+  const sum = $('#sum'); sum.textContent = ''; items.forEach(i => sum.append(i));
+}
+function level(n){
+  if (n.warns.some(w => w.lv === 'bad')) return 'bad';
+  if (n.warns.some(w => w.lv === 'warn')) return 'warn';
+  return '';
+}
+function renderNode(n){
+  const lv = level(n);
+  const barCls = n.share >= .4 ? 'b' : n.share >= .15 ? 'w' : '';
+  const name = n.rel ? n.rel + (n.alias ? ' ' + n.alias : '') : '';
+  const card = h('button', {class: 'card' + (lv ? ' lv-' + lv : ''), type:'button', onclick: () => select(n)},
+    h('span', {class:'c1'},
+      h('span', {class:'step', title:'Order in which this step starts delivering rows'}, '#' + n.step),
+      h('span', {class:'ttl'}, n.type),
+      n.idx ? h('span', {class:'rel'}, 'via ' + n.idx) : null,
+      name ? h('span', {class:'rel'}, 'on ' + name) : null,
+      lv === 'bad' ? h('span', {class:'chip bad'}, 'check') : lv === 'warn' ? h('span', {class:'chip warn'}, 'slow spot') : null),
+    h('span', {class:'bar'}, h('i', {class:barCls, style:'width:' + Math.max(n.share*100, n.metric > 0 ? 1.5 : 0).toFixed(1) + '%'})),
+    h('span', {class:'c3'},
+      PLAN.analyzed
+        ? [h('span', null, n.neverExec ? 'never executed' : [h('b', null, ms(n.selfMs)), ' here, ' + pct(n.share)]),
+           n.neverExec ? null : h('span', null, 'rows: expected ', h('b', null, fmt(n.estRows)), ', got ', h('b', null, fmt(n.actRows))),
+           n.loops > 1 ? h('span', null, h('b', null, fmt(n.loops)), ' loops') : null]
+        : [h('span', null, 'cost here ', h('b', null, fmt(n.selfCost)), ' (' + pct(n.share) + ')'), h('span', null, 'rows expected ', h('b', null, fmt(n.estRows)))]
+    ));
+  cardOf.set(n, card);
+  const wrap = h('div', {class:'node'}, card);
+  if (n.children.length) wrap.append(h('div', {class:'kids'}, n.children.map(renderNode)));
+  return wrap;
+}
+function select(n){
+  SEL = n;
+  cardOf.forEach((c, k) => c.classList.toggle('sel', k === n));
+  const d = $('#detail'); d.textContent = '';
+  const full = n.type + (n.idx ? ' using ' + n.idx : '') + (n.rel ? ' on ' + n.rel + (n.alias ? ' ' + n.alias : '') : '');
+  d.append(h('div', null, h('h3', null, 'Step #' + n.step + (n === PLAN.slowest ? ' - biggest cost' : '')), h('h2', null, full)));
+  d.append(h('div', null, h('h3', null, 'In plain English'), h('p', null, plain(n))));
+  if (n.warns.length) d.append(h('div', null, h('h3', null, 'Look at this'), n.warns.map(w => h('div', {class:'note ' + w.lv}, w.t))));
+  const kv = [['Rows expected', fmt(n.estRows)]];
+  if (n.actual && !n.neverExec){
+    kv.push(['Rows actually returned (per loop)', fmt(n.actRows)], ['Loops', fmt(n.loops)],
+      ['Time per loop, first row to last', fmt(n.startMs) + ' to ' + fmt(n.endMs) + ' ms'],
+      ['Total in this step with children', ms(n.totalMs)],
+      ['In this step alone', ms(n.selfMs) + ' (' + pct(n.share) + ')']);
+  } else kv.push(['Cost, first row to last', fmt(n.startCost) + ' to ' + fmt(n.totalCost)], ['Cost in this step alone', fmt(n.selfCost) + ' (' + pct(n.share) + ')']);
+  kv.push(['Row width', fmt(n.width) + ' bytes']);
+  d.append(h('div', null, h('h3', null, 'Numbers'), h('div', {class:'kv'}, kv.map(r => [h('span', null, r[0]), h('span', null, r[1])]))));
+  if (n.actual && n.loops > 1 && !n.neverExec) d.append(h('p', {class:'hint'}, 'Total time is time per loop times loops: ' + fmt(n.endMs) + ' ms x ' + fmt(n.loops) + '.'));
+  if (n.details.length) d.append(h('div', null, h('h3', null, 'Details from the plan'), h('pre', {class:'raw'}, n.details.join('\n'))));
+  if (n.children.length) d.append(h('p', {class:'hint'}, n.children.length === 1 ? 'Receives rows from step #' + n.children[0].step + '.' : 'Receives rows from steps ' + n.children.map(c => '#' + c.step).join(' and ') + '.' + (isHashJoin(n.type) ? ' It builds from the lower child first.' : '')));
+}
+function stopPlay(){
+  clearInterval(timer); timer = null;
+  cardOf.forEach(c => c.classList.remove('playing'));
+  $('#play').hidden = false; $('#stop').hidden = true;
+}
+function startPlay(){
+  stopPlay(); let i = 0; $('#play').hidden = true; $('#stop').hidden = false;
+  const tick = () => {
+    cardOf.forEach(c => c.classList.remove('playing'));
+    if (i >= PLAN.order.length){ stopPlay(); return; }
+    const n = PLAN.order[i++]; cardOf.get(n).classList.add('playing'); select(n);
+    cardOf.get(n).scrollIntoView({block:'nearest'});
+  };
+  tick(); timer = setInterval(tick, 1100);
+}
+function load(key){
+  const s = SAMPLES[key];
+  $('#planText').value = s.plan; $('#sampleSql').textContent = s.sql; $('#sampleSql').hidden = false;
+  render(s.plan);
+}
+document.querySelectorAll('[data-sample]').forEach(b => b.addEventListener('click', () => load(b.dataset.sample)));
+$('#go').addEventListener('click', () => { $('#sampleSql').hidden = true; render($('#planText').value); });
+$('#clear').addEventListener('click', () => { $('#planText').value = ''; $('#sampleSql').hidden = true; $('#result').hidden = true; $('#err').textContent = ''; stopPlay(); });
+$('#play').addEventListener('click', startPlay);
+$('#stop').addEventListener('click', stopPlay);
+
+/* ---------- tab 2: command pipeline ---------- */
+const STAGES = [
+  {k:'parse',   t:'1. Parse',            d:'Checks the SQL grammar and builds a parse tree. Typos fail here.'},
+  {k:'resolve', t:'2. Resolve and rewrite', d:'Looks up tables and columns, and expands views.'},
+  {k:'plan',    t:'3. Plan',             d:'Reads table statistics, compares ways to run the query, estimates the cost of each, and keeps the cheapest.'},
+  {k:'exec',    t:'4. Execute',          d:'Runs the plan. The top node asks the nodes below for rows, all the way down to the table scans.'},
+  {k:'ret',     t:'5. Return',           d:'Sends the result to you.'}
+];
+const STATE_LABEL = {run:'runs', skip:'does not run', defer:'postponed', reuse:'reused'};
+const CMDS = {
+  'EXPLAIN': {
+    sql:'EXPLAIN\nSELECT * FROM orders WHERE customer_id = 42;',
+    st:['run','run','run','skip','run'],
+    notes:{exec:'Your query is never run, so nothing is read or changed.', ret:'You get the plan as text, not data rows.'},
+    out:'The plan with estimated cost and rows. Safe and instant, but every number is a guess from statistics.'},
+  'EXPLAIN ANALYZE': {
+    sql:'EXPLAIN ANALYZE\nSELECT * FROM orders WHERE customer_id = 42;',
+    st:['run','run','run','run','run'],
+    notes:{exec:'The query really runs, and each node is timed.', ret:'The query\'s own rows are thrown away. You get the plan with real times and row counts.'},
+    out:'The plan with estimates next to measured reality. This is the one to use for finding slow steps.',
+    warn:'It really executes the statement. For INSERT, UPDATE or DELETE, wrap it so nothing sticks: BEGIN; EXPLAIN ANALYZE ...; ROLLBACK;'},
+  'PREPARE': {
+    sql:'PREPARE find_orders (int) AS\n  SELECT * FROM orders WHERE customer_id = $1;',
+    st:['run','run','defer','skip','run'],
+    notes:{plan:'Waits until EXECUTE supplies a real value for $1.', exec:'Nothing runs yet.', ret:'Just a confirmation: PREPARE.'},
+    out:'A named statement saved for this session. Parsing is done once; the rest waits.'},
+  'EXECUTE': {
+    sql:'EXECUTE find_orders(42);',
+    st:['reuse','reuse','run','run','run'],
+    notes:{parse:'Reuses the saved parse tree from PREPARE.', resolve:'Reuses the saved result.', plan:'For the first few runs Postgres plans with your actual value. It may later switch to one reusable generic plan.'},
+    out:'The result rows of the saved statement, run with the value you passed.'},
+  'ANALYZE': {
+    sql:'ANALYZE orders;',
+    st:['skip','skip','skip','skip','skip'], stats:true,
+    notes:{parse:'No query is planned or run.', ret:'Just a confirmation: ANALYZE.'},
+    out:'Updated statistics for the table: row count, common values and value histograms. The planner reads these next time. It changes how future queries are planned, not what they return.'}
+};
+let curCmd = 'EXPLAIN', pipeTimers = [];
+function renderCmds(){
+  const c = $('#cmds'); c.textContent = '';
+  Object.keys(CMDS).forEach(k => c.append(h('button', {type:'button', 'aria-pressed': String(k === curCmd), onclick: () => { curCmd = k; resetPipe(); renderCmds(); }}, k)));
+}
+function resetPipe(){
+  pipeTimers.forEach(clearTimeout); pipeTimers = [];
+  const cm = CMDS[curCmd]; $('#cmdsql').textContent = cm.sql;
+  const pipe = $('#pipe'); pipe.textContent = '';
+  STAGES.forEach((s, i) => {
+    const st = cm.st[i];
+    pipe.append(h('div', {class:'stage ' + st, id:'st-' + i},
+      h('h3', null, s.t), h('span', {class:'tag'}, STATE_LABEL[st]), h('p', null, cm.notes[s.k] || s.d)));
+  });
+  const stats = $('#stats'); stats.className = 'stats' + (cm.stats ? ' lit' : ''); stats.textContent = '';
+  stats.append(h('b', null, 'Statistics'), cm.stats
+    ? 'ANALYZE samples the table and writes these numbers. This is its whole job.'
+    : 'The planner reads these in step 3 to estimate how many rows each step returns. Stale statistics lead to bad plans.');
+  const ob = $('#outbox'); ob.textContent = '';
+  ob.append(h('p', null, h('b', null, 'What you get: '), cm.out));
+  if (cm.warn) ob.append(h('div', {class:'warnbox'}, cm.warn));
+}
+function runPipe(){
+  resetPipe();
+  const cm = CMDS[curCmd];
+  document.querySelectorAll('.stage').forEach(e => e.style.opacity = '.35');
+  if (cm.stats){ document.querySelectorAll('.stage').forEach(e => e.style.opacity = ''); $('#stats').classList.add('lit'); return; }
+  STAGES.forEach((s, i) => pipeTimers.push(setTimeout(() => {
+    document.querySelectorAll('.stage').forEach(e => e.classList.remove('now'));
+    const e = $('#st-' + i); e.style.opacity = ''; e.classList.add('now');
+    if (i === STAGES.length - 1) pipeTimers.push(setTimeout(() => e.classList.remove('now'), 800));
+  }, i * 800)));
+}
+$('#runpipe').addEventListener('click', runPipe);
+$('#resetpipe').addEventListener('click', resetPipe);
+
+/* ---------- tab 2: anatomy of a plan line ---------- */
+const ANAT = [
+  ['Seq Scan','n','Node type','The operation this step performs. Seq Scan reads a whole table row by row. Other common ones: Index Scan, Hash Join, Sort.'],
+  [' on '],
+  ['orders o','n','Table and alias','The table being read, and the short name the query gave it.'],
+  ['   ('],
+  ['cost=0.00','n','Startup cost','Estimated cost before the first row can come out. Sorts and hash builds have a high startup cost; a plain scan starts at 0.'],
+  ['..'],
+  ['4290.00','n','Total cost','Estimated cost to return all rows. The unit is arbitrary (roughly "one sequential page read"). Compare plans with it; it is not milliseconds.'],
+  [' '],
+  ['rows=50000','n','Expected rows','How many rows the planner guesses this step returns, per loop. Compare with the actual rows on the right.'],
+  [' '],
+  ['width=4','n','Row width','Average size of an output row in bytes.'],
+  [')   ('],
+  ['actual time=0.015','a','Actual startup time','Real milliseconds until the first row appeared, per loop. Only shown with ANALYZE.'],
+  ['..'],
+  ['48.300','a','Actual total time','Real milliseconds until the last row appeared, per loop. Multiply by loops for the full time spent in this step, children included.'],
+  [' '],
+  ['rows=48210','a','Actual rows','How many rows really came out, per loop. If this is 10x off from the expected rows, the planner was misled.'],
+  [' '],
+  ['loops=1','a','Loops','How many times this step ran. Inner sides of a Nested Loop run once per outer row, so loops can be in the thousands.'],
+  [')']
+];
+function renderAnat(){
+  const box = $('#anat'); box.textContent = '';
+  const info = $('#anatx');
+  const pick = (btn, p) => {
+    box.querySelectorAll('.p').forEach(b => b.setAttribute('aria-pressed', 'false'));
+    btn.setAttribute('aria-pressed', 'true');
+    info.textContent = ''; info.append(h('b', null, p[0]), ' is the ', h('b', null, p[2].toLowerCase()), '. ', p[3]);
+  };
+  let first = null;
+  ANAT.forEach(p => {
+    if (p.length === 1){ box.append(p[0]); return; }
+    const b = h('button', {type:'button', class:'p' + (p[1] === 'a' ? ' act' : ''), 'aria-pressed':'false', onclick: () => pick(b, p)}, p[0]);
+    if (!first) first = [b, p];
+    box.append(b);
+  });
+  pick(first[0], first[1]);
+}
+
+/* ---------- tabs and start ---------- */
+function showTab(which){
+  const plan = which !== 'how';
+  $('#panel-plan').hidden = !plan; $('#panel-how').hidden = plan;
+  $('#tab-plan').setAttribute('aria-selected', String(plan)); $('#tab-how').setAttribute('aria-selected', String(!plan));
+  try { history.replaceState(null, '', plan ? '#plan' : '#how'); } catch (e) {}
+}
+$('#tab-plan').addEventListener('click', () => showTab('plan'));
+$('#tab-how').addEventListener('click', () => showTab('how'));
+renderCmds(); resetPipe(); renderAnat();
+load('join');
+if (location.hash === '#how') showTab('how');
+</script>
+</body>
+</html>
